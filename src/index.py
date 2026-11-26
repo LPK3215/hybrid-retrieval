@@ -40,8 +40,17 @@ class VectorIndex:
             embedding_function or config.build_embedding_function()
         )
         self.client = chromadb.PersistentClient(path=self.chroma_dir)
+        self._bind()
+
+    def _bind(self):
+        """（重新）绑定 collection 句柄。
+
+        Chroma 的 collection 对象持磁盘 UUID；bench / build-index 等进程
+        调 reset() 会删除并以新 UUID 重建，本进程内存里的旧句柄随即失效
+        （报 NotFoundError）。句柄类操作统一经此方法自愈重取。
+        """
         self.collection = self.client.get_or_create_collection(
-            name=collection,
+            name=self.collection_name,
             embedding_function=self._embedding_function,
             metadata={"hnsw:space": "cosine"},
         )
@@ -57,11 +66,7 @@ class VectorIndex:
             self.client.delete_collection(self.collection_name)
         except Exception:
             pass
-        self.collection = self.client.get_or_create_collection(
-            name=self.collection_name,
-            embedding_function=self._embedding_function,
-            metadata={"hnsw:space": "cosine"},
-        )
+        self._bind()
 
     def add(self, blocks):
         ids = [b["block_id"] for b in blocks]
@@ -74,10 +79,21 @@ class VectorIndex:
         return len(ids)
 
     def count(self):
-        return self.collection.count()
+        try:
+            return self.collection.count()
+        except Exception:  # 句柄被外部进程 reset 后失效（UUID 已变），重取一次
+            self._bind()
+            return self.collection.count()
 
     def search(self, q, k, min_score=None):
         """返回 [(block_id, score)]，score = 1 - cosine 距离，越大越相关。"""
+        try:
+            return self._search(q, k, min_score)
+        except Exception:  # 同 count()：句柄失效则重取重试
+            self._bind()
+            return self._search(q, k, min_score)
+
+    def _search(self, q, k, min_score=None):
         res = self.collection.query(query_texts=[q], n_results=min(k, self.count()))
         out = []
         ids = res["ids"][0]

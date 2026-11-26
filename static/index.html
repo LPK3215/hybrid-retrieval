@@ -90,6 +90,18 @@
   .btn:hover { opacity: .92; }
   .btn:active { transform: scale(.98); }
   .btn:disabled { opacity: .55; cursor: wait; }
+  .search-row input[type=number] {
+    width: 96px;
+    padding: 11px 12px;
+    font-size: 14px;
+    border: 1.5px solid var(--line);
+    border-radius: 10px;
+    background: #fff;
+    color: var(--ink);
+  }
+  .search-row label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink-2); white-space: nowrap; }
+  #splitSummary { margin-top: 12px; font-size: 13px; color: var(--ink-2); }
+  .card .txt.full { -webkit-line-clamp: unset; display: block; white-space: pre-wrap; word-break: break-all; }
 
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; align-items: center; }
   .chips .label { font-size: 12px; color: var(--ink-2); margin-right: 2px; }
@@ -194,6 +206,9 @@
   footer table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12.5px; }
   footer th, footer td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; }
   footer th { background: #f8fafc; }
+  #regTable table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12.5px; }
+  #regTable th, #regTable td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; }
+  #regTable th { background: #f8fafc; }
   .loading { display: none; color: var(--ink-2); font-size: 14px; margin-top: 14px; }
   .loading.show { display: block; }
   .spin {
@@ -221,10 +236,27 @@
   </header>
 
   <section class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap">
+      <h2 style="font-size:16px">分段设置与预览</h2>
+      <span style="font-size:12px;color:var(--ink-2)">选文档 → 调块长/重叠 → 立即重切并逐块查看（不重建索引）</span>
+    </div>
+    <div class="search-row" style="margin-top:12px">
+      <select id="splitDoc"><option value="">全部文档</option></select>
+      <label>块长 <input id="chunkSize" type="number" value="500" min="40" max="4000"></label>
+      <label>重叠 <input id="chunkOverlap" type="number" value="50" min="0" max="499"></label>
+      <button class="btn" id="btnSplit">开始切块</button>
+    </div>
+    <div class="loading" id="splitLoading"><span class="spin"></span>切块中…</div>
+    <div id="splitSummary"></div>
+    <div class="grid" id="splitGrid"></div>
+  </section>
+
+  <section class="panel">
     <div class="search-row">
       <input id="q" type="text" placeholder="输入问题，如：RRF 融合的 k 值默认是多少？" autocomplete="off">
       <select id="mode">
         <option value="rrf" selected>RRF 融合</option>
+        <option value="weighted">Dify 式线性加权</option>
         <option value="rrf_rerank">RRF + Rerank</option>
         <option value="vector">仅向量</option>
         <option value="bm25">仅 BM25</option>
@@ -243,6 +275,31 @@
     <div class="goldbar" id="goldbar"></div>
     <div class="metrics" id="metrics" style="display:none"></div>
     <div class="loading" id="loading"><span class="spin"></span>检索中…（首请求需加载本地模型，可能数十秒）</div>
+  </section>
+
+  <section class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap">
+      <h2 style="font-size:16px">参考问题回归（质量闭环）</h2>
+      <span style="font-size:12px;color:var(--ink-2)">对标注集全部 query 跑一遍；通过 = 该题全部 gold 进前 k，与 Dify 同口径</span>
+    </div>
+    <div class="search-row" style="margin-top:12px">
+      <select id="regMode">
+        <option value="rrf" selected>RRF 融合</option>
+        <option value="weighted">Dify 式线性加权</option>
+        <option value="vector">仅向量</option>
+        <option value="bm25">仅 BM25</option>
+        <option value="rrf_rerank">RRF + Rerank</option>
+      </select>
+      <select id="regTopk">
+        <option value="5">top-5</option>
+        <option value="10" selected>top-10</option>
+        <option value="20">top-20</option>
+      </select>
+      <button class="btn" id="btnReg">运行回归</button>
+    </div>
+    <div class="loading" id="regLoading"><span class="spin"></span>回归中…（每条都要过一次检索，约需几十秒）</div>
+    <div id="regSummary"></div>
+    <div id="regTable"></div>
   </section>
 
   <section class="results" id="results" style="display:none">
@@ -338,6 +395,50 @@ function cardHtml(h, goldSet) {
   </div>`;
 }
 
+function splitCardHtml(b, i) {
+  return `<div class="card">
+    <div class="top">
+      <span class="rank">${i + 1}</span>
+      <span class="bid">${esc(b.block_id)}</span>
+      <span class="score">${b.chars} 字</span>
+      <span class="tag">${esc(b.doc_id)}</span>
+    </div>
+    <div class="sec">${esc(b.section || "")}</div>
+    <div class="txt full">${esc(b.text)}</div>
+  </div>`;
+}
+
+async function doSplit() {
+  const docId = $("splitDoc").value;
+  const size = Number($("chunkSize").value) || 500;
+  const overlap = Number($("chunkOverlap").value) || 0;
+  $("btnSplit").disabled = true;
+  $("splitLoading").classList.add("show");
+  $("splitSummary").textContent = "";
+  $("splitGrid").innerHTML = "";
+  try {
+    const d = await api("/api/split", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_id: docId, chunk_size: size, overlap })
+    });
+    if (d.error) { $("splitSummary").textContent = "失败：" + d.error; return; }
+    const chars = d.blocks.map(b => b.chars);
+    const avg = Math.round(chars.reduce((a, b) => a + b, 0) / Math.max(1, chars.length));
+    const max = Math.max(0, ...chars);
+    $("splitSummary").textContent =
+      `${d.doc_count} 份文档 · ${d.count} 块 · 块长 ${d.chunk_size} / 重叠 ${d.overlap} · 平均 ${avg} 字 · 最长 ${max} 字`;
+    $("splitGrid").className = "grid";
+    $("splitGrid").innerHTML = d.blocks.length
+      ? d.blocks.map(splitCardHtml).join("")
+      : '<div class="empty">无结果</div>';
+  } catch (e) {
+    $("splitSummary").textContent = "请求失败：" + String(e);
+  } finally {
+    $("btnSplit").disabled = false;
+    $("splitLoading").classList.remove("show");
+  }
+}
+
 async function doSearch() {
   const q = $("q").value.trim();
   if (!q) return;
@@ -361,7 +462,7 @@ async function doSearch() {
   try {
     if (mode === "compare") {
       $("resTitle").textContent = `四模式对比：${q}`;
-      const modes = ["vector", "bm25", "rrf", "rrf_rerank"];
+      const modes = ["vector", "bm25", "rrf", "weighted", "rrf_rerank"];
       const settled = await Promise.allSettled(
         modes.map(m => api("/api/search", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -419,6 +520,17 @@ async function init() {
   }
 
   try {
+    const ds = await api("/api/docs");
+    const sel = $("splitDoc");
+    (ds.docs || []).forEach(d => {
+      const el = document.createElement("option");
+      el.value = d.doc_id;
+      el.textContent = `${d.doc_id}（${d.chars} 字）`;
+      sel.appendChild(el);
+    });
+  } catch (e) { console.warn("docs load failed", e); }
+
+  try {
     const qs = await api("/api/queries");
     QUERIES = qs.queries || [];
     const chips = $("chips");
@@ -454,7 +566,43 @@ async function init() {
   }
 }
 
+async function doRegression() {
+  const mode = $("regMode").value;
+  const topK = parseInt($("regTopk").value, 10);
+  $("regLoading").style.display = "block";
+  $("regSummary").innerHTML = "";
+  $("regTable").innerHTML = "";
+  try {
+    const d = await api("/api/regression", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode, top_k: topK }),
+    });
+    const pct = (d.pass_rate * 100).toFixed(1);
+    $("regSummary").innerHTML =
+      `<div class="metrics">` +
+      `<div class="metric"><div class="k">通过率 @${d.top_k}</div><div class="v ${d.pass_rate >= 0.8 ? "hi" : ""}">${d.passed}/${d.n} · ${pct}%</div></div>` +
+      `<div class="metric"><div class="k">MRR@${d.top_k}</div><div class="v">${d.mrr ?? "-"}</div></div>` +
+      `<div class="metric"><div class="k">nDCG@${d.top_k}</div><div class="v">${d.ndcg_at_10 ?? "-"}</div></div>` +
+      `<div class="metric"><div class="k">p50 时延</div><div class="v">${d.lat_p50_ms ?? "-"} ms</div></div>` +
+      `</div>`;
+    const rows = d.queries.map(q =>
+      `<tr><td>${esc(q.id)}</td><td>${esc(q.type)}</td><td>${esc(q.text)}</td>` +
+      `<td>${q.hit_count}/${q.gold_count}</td><td>${q.recall_at_10 ?? "-"}</td>` +
+      `<td>${q.passed ? "✅" : "❌"}</td><td>${q.lat_ms} ms</td></tr>`
+    ).join("");
+    $("regTable").innerHTML =
+      `<table><thead><tr><th>ID</th><th>类型</th><th>问题</th><th>gold 命中</th><th>R@${d.top_k}</th><th>通过</th><th>时延</th></tr></thead><tbody>${rows}</tbody></table>`;
+  } catch (e) {
+    $("regSummary").innerHTML = `<div class="empty">回归失败：${esc(String(e))}</div>`;
+  } finally {
+    $("regLoading").style.display = "none";
+  }
+}
+
 $("btn").onclick = doSearch;
+$("btnSplit").onclick = doSplit;
+$("btnReg").onclick = doRegression;
 $("q").addEventListener("keydown", e => { if (e.key === "Enter") doSearch(); });
 init();
 </script>

@@ -4,7 +4,8 @@
   vector     只走向量
   bm25       只走稀疏
   rrf        向量 + BM25 走 RRF 融合
-  rrf_rerank  RRF 后再过 bge-reranker 精排
+  rrf_rerank RRF 后再过 bge-reranker 精排
+  weighted   Dify 式线性加权：vector_weight × 余弦 + keyword_weight × TF-IDF 余弦
 
 四条口径（总纲 7.5 / 7.9 / 7.11）：
   1. 每一路设阈值，低于阈值丢弃；
@@ -77,6 +78,9 @@ class HybridRetriever:
         vector_min=None,
         rerank_top=20,
         vector_q=None,
+        vector_weight=0.5,
+        keyword_weight=0.5,
+        score_threshold=None,
     ):
         """统一入口，返回 list[dict]：block_id / score / rank / source。
 
@@ -105,6 +109,28 @@ class HybridRetriever:
             )
             final = self._rerank(q, fused, top_k)
             return self._fmt(final, "rrf+rerank")
+        if mode == "weighted":
+            # Dify 式线性加权（weight_rerank 去壳复刻，见 dify_fusion.py）：
+            # 候选 = 向量 top-k ∪ BM25 top-k；向量分缺失补 0；关键词侧 TF-IDF 余弦。
+            from .dify_fusion import weighted_scores
+            from .index import tokenize
+
+            cand_k = max(vector_k, bm25_k, rerank_top)
+            v_hits = dict(self._vector(vq, cand_k, vector_min))
+            b_hits = dict(self._bm25(q, cand_k, bm25_min_ratio))
+            bids = list(dict.fromkeys([*v_hits, *b_hits]))
+            texts = [self.bi.texts[self.bi.block_ids.index(b)] for b in bids]
+            tokens = [tokenize(t, self.bi.dict_words, self.bi.use_jieba) for t in texts]
+            v_scores = [v_hits.get(b, 0.0) for b in bids]
+            scores = weighted_scores(
+                q, v_scores, tokens,
+                vector_weight=vector_weight, keyword_weight=keyword_weight,
+            )
+            pairs = [(b, float(s)) for b, s in zip(bids, scores, strict=True)]
+            if score_threshold is not None:
+                pairs = [(b, s) for b, s in pairs if s >= score_threshold]
+            pairs.sort(key=lambda x: -x[1])
+            return self._fmt(pairs[:top_k], "weighted")
         raise ValueError(f"unknown mode: {mode}")
 
     @staticmethod

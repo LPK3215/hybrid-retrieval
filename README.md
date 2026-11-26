@@ -1,17 +1,18 @@
 # 混合检索实验台（Hybrid Retrieval Bench）
 
-> 一个可离线复现的 Hybrid Retrieval 实验与演示平台：稠密向量（Chroma）+ 稀疏关键词（rank_bm25/jieba）双路召回，RRF 融合，bge-reranker-base 交叉编码器重排，配 20 条人工标注测试集、五组工程探针与毫秒级时延口径。
+> 一个可离线复现的 Hybrid Retrieval 实验与演示平台：稠密向量（Chroma）+ 稀疏关键词（rank_bm25/jieba）双路召回，RRF 融合，bge-reranker-base 交叉编码器重排，配 50 条人工标注测试集、六组工程探针与毫秒级时延口径。
+> 2026-11-26 增量：Dify 式线性加权臂（复刻其 weight_rerank 公式）、父子分段（小块索引 + 父块回填）、参考问题一键回归面板（质量闭环收口）。
 > 定位：Agent 专项「文档处理与 RAG」模块混合检索实验的落地实现，代码、实验数据与工具形态三者齐备。
 
 ## 一、它是什么
 
 把「文档处理与 RAG」专项里关于混合检索的判断做成可跑、可测、可演示的东西：
 
-- **四种检索模式**：`vector`（纯稠密）/ `bm25`（纯稀疏）/ `rrf`（融合）/ `rrf_rerank`（融合 + 重排）
-- **20 条标注测试集**：12 条精确词（含专有名词/参数，BM25 强项）+ 8 条语义改写（自然语言转述，向量强项），每条人工核对块全文后绑定 1~3 个 gold 块
+- **五种检索模式**：`vector`（纯稠密）/ `bm25`（纯稀疏）/ `rrf`（融合）/ `rrf_rerank`（融合 + 重排）/ `weighted`（Dify 式线性加权：余弦 × 权重 + TF-IDF 余弦 × 权重）
+- **50 条标注测试集**：30 条精确词（含专有名词/参数，BM25 强项）+ 20 条语义改写（自然语言转述，向量强项），每条人工核对块全文后绑定 1~3 个 gold 块；另存原始 20 条于 `queries.json`
 - **五项指标**：Recall@3/5/10、MRR、nDCG、时延 p50，按 query 类型分组
 - **五组工程探针**：分词方式 / BM25 阈值 / RRF k / 候选数 / 块大小，把「经验口径」变成数字
-- **工具形态**：FastAPI 网关 + 单页前端（`localhost:8622`），支持四模式横向对比、gold 高亮与实时指标
+- **工具形态**：FastAPI 网关 + 单页前端（`localhost:8622`），支持多模式横向对比、gold 高亮、实时指标、「分段设置与预览」面板（选文档 → 调块长/重叠 → 现场重切并逐块查看，不重建索引、不依赖模型），以及「参考问题回归」面板（对标注集一键跑当前模式，逐题报 R@k 与通过与否）
 - **零外部网络**：全部模型走本地 HuggingFace 缓存（`HF_HUB_OFFLINE=1`），实验可复现
 
 ## 二、目录结构
@@ -23,14 +24,17 @@ hybrid-retrieval/
 │   ├── blocks.json            # 切分后的 470 个块（含 doc_id/section/text）
 │   ├── bm25.pkl               # BM25 索引缓存
 │   ├── chroma/                # Chroma 向量索引（本地持久化）
-│   └── queries.json           # 20 条标注测试集
+│   ├── queries.json           # 20 条原始标注测试集
+│   └── queries_50.json        # 50 条扩样测试集（30 exact + 20 semantic）
 ├── src/                       # 源码（dev 平铺）
 │   ├── config.py              # 路径 / 模型装配 / .env
 │   ├── corpus.py              # 语料加载与分块
 │   ├── index.py               # 向量索引（Chroma）与 BM25 索引
-│   ├── retriever.py           # 四种检索模式 + RRF 融合 + 重排降级
+│   ├── retriever.py           # 五种检索模式 + RRF 融合 + 重排降级
+│   ├── dify_fusion.py         # Dify 式线性加权（weight_rerank 去壳复刻，TF-IDF 余弦）
+│   ├── parent_child.py        # 父子分段：child 索引命中 → 父块回填（复用现有索引）
 │   ├── metrics.py             # Recall / MRR / nDCG
-│   ├── bench.py               # 四组对照主实验
+│   ├── bench.py               # 多组对照主实验（--hyde / --ctx / --weighted 扩展臂）
 │   ├── probes.py              # 五组工程探针
 │   ├── selftest.py            # 机制自测（不依赖模型精度）
 │   ├── server.py              # FastAPI 网关
@@ -61,6 +65,12 @@ python -m src.cli build-index
 # 4. 跑四组对照主实验（约 2 分钟）
 python -m src.cli bench
 
+# 4b. 追加 Dify 式线性加权臂（与 RRF 路线对照，约 1 分钟）
+python -m src.cli bench --queries data/queries_50.json --weighted
+
+# 4c. 父子分段对照（child 粒度 vs 父块回填）
+python scripts/verify_parent_child.py
+
 # 5. 跑五组工程探针（约 5-8 分钟，块大小探针会重建索引）
 python -m src.cli probes
 
@@ -71,7 +81,37 @@ python -m src.cli serve
 python -m src.cli demo "RRF 融合的 k 值默认是多少？"
 ```
 
+### 分段设置与预览（2026-11-26 新增）
+
+首页顶部面板：选择文档 → 调块长与重叠 → 「开始切块」，立即按当前参数重切原文并逐块显示（序号、block_id、所属文档、章节路径、字数、全文），并汇总总块数 / 平均块长 / 最长块。接口为 `GET /api/docs` 与 `POST /api/split`。切完可改参数重切，再回搜索面板验证不同分块下的召回差异——即 Dify 知识库「分段设置 → 预览 → 检索测试」链路的自主离线版：纯本地计算，不重建索引，不加载任何模型。
+
 > 说明：模型首次使用需已在本机 HuggingFace 缓存（`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`、`BAAI/bge-reranker-base`，embedding 对照另需 `BAAI/bge-small-zh-v1.5` 与 `moka-ai/m3e-small`）。全程 `HF_HUB_OFFLINE=1`，无外网请求。
+
+## 三点五、2026-11-26 增量：三条对照数字
+
+同一语料（470 块）、同一 50 条测试集、同 top-k=10；权威数据 `runs/20261126-weighted-bench/`，父子对照复现脚本 `scripts/verify_parent_child.py`。
+
+**① Dify 式线性加权 vs RRF（all 口径）**
+
+| 模式 | Recall@3 | Recall@5 | Recall@10 | MRR | nDCG | p50 |
+|---|---|---|---|---|---|---|
+| rrf | **0.517** | **0.593** | **0.633** | **0.599** | **0.546** | 10.9ms |
+| weighted | 0.400 | 0.497 | 0.630 | 0.507 | 0.488 | 63.0ms |
+
+结论：**尾部打平、头部全面落后，且慢 6 倍**（p50 63ms vs 10.9ms，关键词侧 TF-IDF 余弦要现算）。Dify 的加权价值在两路量纲对齐时实现简单、权重可调；要头部名次与延迟，RRF 是更优解。「读过 Dify 设计又验证过」的硬料。
+
+**② 父子分段 vs child 粒度（parent 口径换算后，口径较宽，看方向不看绝对值）**
+
+| 口径 | Recall@10 | MRR | nDCG |
+|---|---|---|---|
+| child-rrf | 0.633 | 0.599 | 0.546 |
+| pc-rrf（父块回填） | **0.850** | **0.682** | **0.697** |
+
+其中 semantic 子集 R@10 从 0.433 抬到 0.775。注意 gold 同步换算到了父块集合，命中一个父块即覆盖其下全部 child，**指标天然变宽，不可当作精度提升**；真实收益是返回上下文完整度（每块 ~1300 字、5 个 child）。
+
+**③ 质量闭环（页面一键回归）**
+
+`/api/regression`：对标注集逐题跑指定模式，判据与 Dify 一致（该题全部 gold 进前 k 算通过）。当前基线 rrf @top-10：pass_rate 0.30（6/20）、MRR 0.5625、nDCG 0.4577。改完分块/检索设置后重跑对比 pass_rate 即知是否回退。
 
 ## 四、主实验结论（2026-11-14）
 
